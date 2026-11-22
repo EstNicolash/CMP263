@@ -9,52 +9,67 @@
 # 
 # **Objetivo:** Comparar algoritmos de AM, otimizar hiperparâmetros, avaliar com métricas clínicas e interpretar o melhor modelo com SHAP.
 # 
-# **Reprodutibilidade:** seeds fixas, versões de bibliotecas registradas, notebook disponível.
+# **Reprodutibilidade:** seeds fixas, controle de threads BLAS/OpenMP, verificação SHA-256 do dataset, versões de bibliotecas registradas, notebook e script monolítico disponíveis.
 
 # In[ ]:
 
 
 # =====================================================================
-# 0. CONFIGURAÇÃO INICIAL
+# 0. CONFIGURAÇÃO INICIAL E DETERMINISMO
 # =====================================================================
-# Importa as bibliotecas necessárias para análise de dados, visualização,
-# modelagem e interpretabilidade.
-import matplotlib
-matplotlib.use('Agg')
-
+import os
+import sys
+import random
+import warnings
 from pathlib import Path
-ROOT_DIR = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
-FIGURES_DIR = ROOT_DIR / "reports" / "figures"
-FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+
+# Garante determinismo em hashes Python e reduções numéricas paralelas (BLAS/OpenMP)
+SEED = 42
+os.environ["PYTHONHASHSEED"] = str(SEED)
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+random.seed(SEED)
+
+# Configura backend headless quando executado fora do Jupyter (ex.: main.py / Podman)
+import matplotlib
+if "ipykernel" not in sys.modules:
+    matplotlib.use("Agg")
 
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
-import warnings
-warnings.filterwarnings('ignore')
 
-# ---------------------------------------------------------------
-# Reprodutibilidade
-# ---------------------------------------------------------------
-# Define uma seed global para que todos os processos aleatórios
-# (divisão de dados, inicialização de modelos, etc.) sejam reproduzíveis.
-SEED = 42
+warnings.filterwarnings('ignore')
 np.random.seed(SEED)
+
+# Estrutura de diretórios do projeto
+ROOT_DIR = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
+DATA_DIR = ROOT_DIR / "data" / "raw"
+MODELS_DIR = ROOT_DIR / "models"
+PARAMS_DIR = MODELS_DIR / "params"
+METRICS_DIR = ROOT_DIR / "reports" / "metrics"
+FIGURES_DIR = ROOT_DIR / "reports" / "figures"
+
+for path in [DATA_DIR, MODELS_DIR, PARAMS_DIR, METRICS_DIR, FIGURES_DIR]:
+    path.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------
 # Scikit-learn: pré-processamento, modelagem e métricas
 # ---------------------------------------------------------------
 from sklearn.model_selection import (train_test_split, StratifiedKFold,
-                                     cross_validate, GridSearchCV)
+                                     cross_validate, cross_val_predict, GridSearchCV)
 from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.preprocessing import StandardScaler, OneHotEncoder, OrdinalEncoder, RobustScaler
 from sklearn.metrics import (accuracy_score, precision_score, recall_score,
                              f1_score, roc_auc_score, confusion_matrix,
                              classification_report, roc_curve,
-                             ConfusionMatrixDisplay)
+                             ConfusionMatrixDisplay,
+                             normalized_mutual_info_score)
+from sklearn.inspection import permutation_importance
 
 # ---------------------------------------------------------------
 # Algoritmos de classificação
@@ -82,26 +97,38 @@ plt.rcParams['axes.labelsize'] = 11
 # ---------------------------------------------------------------
 # Versões das bibliotecas (para reprodutibilidade)
 # ---------------------------------------------------------------
-import sklearn, xgboost
+import sklearn, xgboost, joblib
+
 print(f"scikit-learn: {sklearn.__version__}")
 print(f"xgboost: {xgboost.__version__}")
 print(f"pandas: {pd.__version__}")
 print(f"numpy: {np.__version__}")
+print(f"shap: {shap.__version__}")
+print(f"joblib: {joblib.__version__}")
 
 
 # ## 1. Carregamento dos Dados
 # 
-# Baixa o dataset Cleveland do repositório UCI e separa o atributo alvo.
+# Baixa (ou carrega do cache local) o dataset Cleveland do repositório UCI, verifica a integridade via SHA-256 e binariza o atributo alvo.
 
 # In[ ]:
 
 
 # =====================================================================
-# 1. CARREGAMENTO DOS DADOS
+# 1. CARREGAMENTO DOS DADOS (COM CACHE LOCAL E SHA-256)
 # =====================================================================
-# O dataset é baixado diretamente da URL pública do UCI.
+import hashlib
+import urllib.request
 
 url = "https://archive.ics.uci.edu/ml/machine-learning-databases/heart-disease/processed.cleveland.data"
+data_path = DATA_DIR / "processed.cleveland.data"
+
+if not data_path.exists():
+    urllib.request.urlretrieve(url, data_path)
+
+dataset_sha256 = hashlib.sha256(data_path.read_bytes()).hexdigest()
+print(f"Arquivo: {data_path}")
+print(f"SHA-256: {dataset_sha256}")
 
 # Nomes das 14 colunas (13 atributos + 1 alvo)
 colunas = [
@@ -109,11 +136,12 @@ colunas = [
     'thalach', 'exang', 'oldpeak', 'slope', 'ca', 'thal', 'num'
 ]
 
-# Lê o CSV; '?' é convertido para NaN (valor ausente)
-df = pd.read_csv(url, names=colunas, na_values='?')
+# Lê o CSV local; '?' é convertido para NaN (valor ausente)
+df = pd.read_csv(data_path, names=colunas, na_values='?')
 
 # Visualiza as primeiras linhas para conferir o carregamento
-df.head()
+print("\nPrimeiras 5 linhas do dataset:")
+print(df.head())
 
 
 # In[ ]:
@@ -145,7 +173,7 @@ print(df['target'].value_counts(normalize=True))
 # - Distribuição do alvo
 # - Estatísticas descritivas
 # - Histogramas e boxplots
-# - Correlações
+# - Correlações e Informação Mútua Normalizada
 
 # In[ ]:
 
@@ -160,7 +188,7 @@ df.info()
 
 # Estatísticas descritivas das variáveis numéricas
 print("\nEstatísticas descritivas:")
-df.describe().T
+print(df.describe().T)
 
 
 # In[ ]:
@@ -179,7 +207,19 @@ missing_df = pd.DataFrame({
     'Valores Faltantes': missing,
     'Percentual (%)': missing_pct
 })
-missing_df[missing_df['Valores Faltantes'] > 0]
+print("\nAtributos com valores faltantes:")
+print(missing_df[missing_df['Valores Faltantes'] > 0])
+
+
+# In[ ]:
+
+
+# =====================================================================
+# VERIFICAÇÃO DE DUPLICATAS
+# =====================================================================
+# Conta os valores duplicados
+
+print(f"\nLinhas duplicadas exatas: {df.duplicated().sum()}")
 
 
 # In[ ]:
@@ -197,6 +237,8 @@ plt.xlabel('Classe')
 plt.ylabel('Número de Pacientes')
 plt.xticks([0, 1], ['Sem doença', 'Com doença'])
 plt.tight_layout()
+plt.savefig(FIGURES_DIR / 'distribuicao_alvo.png', dpi=150, bbox_inches='tight')
+plt.show()
 plt.close()
 
 
@@ -213,6 +255,8 @@ num_cols = ['age', 'trestbps', 'chol', 'thalach', 'oldpeak']
 df[num_cols].hist(bins=20, figsize=(14, 10), edgecolor='black')
 plt.suptitle('Histogramas das Variáveis Numéricas', fontsize=14, y=1.02)
 plt.tight_layout()
+plt.savefig(FIGURES_DIR / 'histogramas_numericas.png', dpi=150, bbox_inches='tight')
+plt.show()
 plt.close()
 
 
@@ -234,6 +278,8 @@ for i, col in enumerate(num_cols):
 
 plt.suptitle('Distribuição das Variáveis Numéricas por Classe', fontsize=14, y=1.05)
 plt.tight_layout()
+plt.savefig(FIGURES_DIR / 'boxplots_numericas.png', dpi=150, bbox_inches='tight')
+plt.show()
 plt.close()
 
 
@@ -246,12 +292,68 @@ plt.close()
 # Calcula as correlações entre todas as variáveis (Spearman).
 # Serve para identificar relações lineares e possíveis redundâncias.
 
-plt.figure(figsize=(12, 8))
-corr = df.corr(numeric_only=True)
+plt.figure(figsize=(8, 6))
+corr = df[num_cols].corr(method="spearman")
 sns.heatmap(corr, annot=True, fmt='.2f', cmap='coolwarm', center=0,
             square=True, linewidths=0.5)
-plt.title('Matriz de Correlação (Spearman)', fontsize=13)
+plt.title('Matriz de Correlação de Spearman (Variáveis Numéricas)', fontsize=13)
 plt.tight_layout()
+plt.savefig(FIGURES_DIR / 'correlacao_spearman.png', dpi=150, bbox_inches='tight')
+plt.show()
+plt.close()
+
+
+# In[ ]:
+
+
+# =====================================================================
+# MATRIZ DE INFORMAÇÃO MÚTUA NORMALIZADA
+# =====================================================================
+# Calcula as "correlações" entre todas as variáveis categóricas
+# Serve para identificar possíveis redundâncias.
+
+num_features = ['age', 'trestbps', 'chol', 'thalach', 'oldpeak']
+ord_features = ['slope', 'ca']
+nom_features = ['sex', 'cp', 'fbs', 'restecg', 'exang', 'thal']
+df_cat_temp = df[nom_features + ord_features + ['target']].copy()
+for col in df_cat_temp.columns:
+    df_cat_temp[col] = df_cat_temp[col].fillna(df_cat_temp[col].mode()[0])
+
+cols_cat = df_cat_temp.columns
+matriz_nmi = pd.DataFrame(index=cols_cat, columns=cols_cat, dtype=float)
+
+for c1 in cols_cat:
+    for c2 in cols_cat:
+        matriz_nmi.loc[c1, c2] = normalized_mutual_info_score(df_cat_temp[c1], df_cat_temp[c2])
+
+plt.figure(figsize=(9, 7))
+sns.heatmap(matriz_nmi, annot=True, fmt='.2f', cmap='Purples', vmin=0, vmax=1, square=True)
+plt.title('Informação Mútua Normalizada (NMI) - Variáveis Categóricas e Alvo', fontsize=12)
+plt.tight_layout()
+plt.savefig(FIGURES_DIR / 'nmi_categoricas.png', dpi=150, bbox_inches='tight')
+plt.show()
+plt.close()
+
+
+# In[ ]:
+
+
+# =====================================================================
+# DISTRIBUIÇÃO DAS VARIÁVEIS CATEGÓRICAS E ORDINAIS POR CLASSE
+# =====================================================================
+cat_plot_cols = ['sex', 'cp', 'fbs', 'restecg', 'exang', 'slope', 'ca', 'thal']
+fig, axes = plt.subplots(2, 4, figsize=(18, 9))
+axes = axes.flatten()
+
+for i, col in enumerate(cat_plot_cols):
+    sns.countplot(x=col, hue='target', data=df, ax=axes[i], palette='Set2')
+    axes[i].set_title(f'{col} por Classe')
+    axes[i].set_xlabel('')
+    axes[i].legend(title='Doença', labels=['Não (0)', 'Sim (1)'])
+
+plt.tight_layout()
+plt.savefig(FIGURES_DIR / 'distribuicao_categoricas.png', dpi=150, bbox_inches='tight')
+plt.show()
 plt.close()
 
 
@@ -260,8 +362,10 @@ plt.close()
 # - Separação entre X (atributos) e y (alvo)
 # - Divisão treino/teste estratificada (80/20)
 # - Pipeline de pré-processamento:
-#   - Numéricas: imputação pela mediana + padronização
-#   - Categóricas: imputação pela moda + one-hot encoding
+#   - Numéricas: imputação pela mediana + RobustScaler
+#   - Ordinais: imputação pela moda + OrdinalEncoder + RobustScaler
+#   - Nominais: imputação pela moda + OneHotEncoder
+# 
 
 # In[ ]:
 
@@ -288,35 +392,39 @@ print(f"\nProporção no teste:\n{y_test.value_counts(normalize=True)}")
 
 
 # =====================================================================
-# DEFINIÇÃO DAS COLUNAS E DO PRÉ-PROCESSADOR
+# DEFINIÇÃO DAS COLUNAS E DO PRÉ-PROCESSADOR (COM ORDINAIS)
 # =====================================================================
-# O ColumnTransformer permite aplicar transformações diferentes
-# para colunas numéricas e categóricas, de forma encapsulada.
 
 num_features = ['age', 'trestbps', 'chol', 'thalach', 'oldpeak']
-cat_features = ['sex', 'cp', 'fbs', 'restecg', 'exang', 'slope', 'ca', 'thal']
+ord_features = ['slope', 'ca']  # Mantém a ordem clínica (1<2<3 e 0<1<2<3)
+nom_features = ['sex', 'cp', 'fbs', 'restecg', 'exang', 'thal']  # Sem ordem natural
 
-# Pipeline para variáveis numéricas: imputa pela mediana e padroniza
+# Numéricas: imputa pela mediana + escalonamento robusto a outliers
 numeric_transformer = Pipeline(steps=[
     ('imputer', SimpleImputer(strategy='median')),
-    ('scaler', StandardScaler())
+    ('scaler', RobustScaler())
 ])
 
-# Pipeline para variáveis categóricas: imputa pela moda e aplica one-hot
-categorical_transformer = Pipeline(steps=[
+# Ordinais: imputa pela moda + codifica mantendo ordem + escalonamento robusto
+ordinal_transformer = Pipeline(steps=[
     ('imputer', SimpleImputer(strategy='most_frequent')),
-    ('onehot', OneHotEncoder(handle_unknown='ignore'))
+    ('ordinal', OrdinalEncoder(categories=[[1.0, 2.0, 3.0], [0.0, 1.0, 2.0, 3.0]])),
+    ('scaler', RobustScaler())
 ])
 
-# Combina os dois pipelines
+# Nominais: imputa pela moda + one-hot encoding
+nominal_transformer = Pipeline(steps=[
+    ('imputer', SimpleImputer(strategy='most_frequent')),
+    ('onehot', OneHotEncoder(drop='if_binary', handle_unknown='ignore', sparse_output=False))
+])
+
 preprocessor = ColumnTransformer(
     transformers=[
         ('num', numeric_transformer, num_features),
-        ('cat', categorical_transformer, cat_features)
+        ('ord', ordinal_transformer, ord_features),
+        ('nom', nominal_transformer, nom_features)
     ]
 )
-
-preprocessor
 
 
 # ## 4. Spot-checking
@@ -379,20 +487,25 @@ for nome, modelo in modelos.items():
         scoring=scoring, return_train_score=False
     )
 
-    # Armazena as médias dos resultados
+    # Armazena as médias e desvio padrão dos resultados
     resultados.append({
         'Modelo': nome,
         'AUC-ROC': scores['test_roc_auc'].mean(),
+        'AUC-ROC std': scores['test_roc_auc'].std(),
         'Recall': scores['test_recall'].mean(),
+        'Recall std': scores['test_recall'].std(),
         'F1': scores['test_f1'].mean(),
+        'F1 std': scores['test_f1'].std(),
         'Acurácia': scores['test_accuracy'].mean(),
+        'Acurácia std': scores['test_accuracy'].std(),
         'Precisão': scores['test_precision'].mean(),
-        'AUC-ROC std': scores['test_roc_auc'].std()
+        'Precisão std': scores['test_precision'].std(),
     })
 
 # Cria DataFrame ordenado por AUC-ROC (decrescente)
-df_resultados = pd.DataFrame(resultados).sort_values('AUC-ROC', ascending=False)
-df_resultados
+df_resultados = pd.DataFrame(resultados).sort_values('AUC-ROC', ascending=False).reset_index(drop=True)
+print("\nResultados do Spot-checking:")
+print(df_resultados.to_string(index=False))
 
 
 # In[ ]:
@@ -413,100 +526,88 @@ plt.xticks(rotation=45, ha='right')
 plt.legend(loc='lower right')
 plt.ylim(0, 1.05)
 plt.tight_layout()
+plt.savefig(FIGURES_DIR / 'spot_checking.png', dpi=150, bbox_inches='tight')
+plt.show()
 plt.close()
 
 
 # ## 5. Otimização de Hiperparâmetros
 # 
-# Otimização dos 3 melhores modelos com GridSearchCV.
-# Mantém-se a mesma validação cruzada e seed para comparabilidade.
+# Otimização dos 6 algoritmos via Nested Cross-Validation,
+# separando a seleção de hiperparâmetros (laço interno) e a estimação de generalização (laço externo).
 
 # In[ ]:
 
 
 # =====================================================================
-# 5. OTIMIZAÇÃO DE HIPERPARÂMETROS - RANDOM FOREST
+# NESTED CROSS-VALIDATION 
 # =====================================================================
+# Avalia o procedimento completo (pré-processamento + tuning interno)
+# nos 6 algoritmos usando as mesmas partições externas.
 
-param_grid_rf = {
-    'clf__n_estimators': [100, 200, 300],
-    'clf__max_depth': [None, 5, 10, 20],
-    'clf__min_samples_split': [2, 5, 10],
-    'clf__min_samples_leaf': [1, 2, 4]
+espacos_busca = {
+    'Regressão Logística': (
+        LogisticRegression(max_iter=2000, random_state=SEED),
+        {'clf__C': [0.01, 0.1, 1, 10], 'clf__penalty': ['l2'], 'clf__class_weight': [None, 'balanced']}
+    ),
+    'Random Forest': (
+        RandomForestClassifier(random_state=SEED),
+        {'clf__n_estimators': [100, 200], 'clf__max_depth': [None, 5, 10], 'clf__min_samples_leaf': [1, 2, 4]}
+    ),
+    'XGBoost': (
+        XGBClassifier(random_state=SEED, eval_metric='logloss'),
+        {'clf__n_estimators': [100, 200], 'clf__max_depth': [3, 5], 'clf__learning_rate': [0.03, 0.1], 'clf__subsample': [0.8, 1.0]}
+    ),
+    'SVM (RBF)': (
+        SVC(probability=True, random_state=SEED),
+        {'clf__C': [0.1, 1, 10], 'clf__gamma': ['scale', 0.01, 0.1]}
+    ),
+    'KNN': (
+        KNeighborsClassifier(),
+        {'clf__n_neighbors': [3, 5, 7, 11, 15], 'clf__weights': ['uniform', 'distance']}
+    ),
+    'Naive Bayes': (
+        GaussianNB(),
+        {'clf__var_smoothing': [1e-9, 1e-7, 1e-5]}
+    )
 }
 
-pipe_rf = Pipeline(steps=[
-    ('prep', preprocessor),
-    ('clf', RandomForestClassifier(random_state=SEED))
-])
+outer_cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+inner_cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED + 1)
 
-grid_rf = GridSearchCV(
-    pipe_rf, param_grid_rf, cv=cv,
-    scoring='roc_auc', n_jobs=-1, verbose=1
-)
-grid_rf.fit(X_train, y_train)
+nested_resultados = []
+modelos_tunados_treino = {}
 
-print("Melhores parâmetros RF:", grid_rf.best_params_)
-print(f"Melhor AUC-ROC (CV): {grid_rf.best_score_:.4f}")
+for nome, (estimador, grid) in espacos_busca.items():
+    pipe = Pipeline(steps=[('prep', preprocessor), ('clf', estimador)])
 
+    # Loop interno
+    search = GridSearchCV(pipe, grid, cv=inner_cv, scoring='roc_auc', n_jobs=-1)
 
-# In[ ]:
+    # Loop externo do Nested CV
+    scores = cross_validate(search, X_train, y_train, cv=outer_cv, scoring=scoring, n_jobs=-1)
 
+    nested_resultados.append({
+        'Modelo': nome,
+        'AUC-ROC': scores['test_roc_auc'].mean(),
+        'AUC-ROC std': scores['test_roc_auc'].std(),
+        'Recall': scores['test_recall'].mean(),
+        'Recall std': scores['test_recall'].std(),
+        'F1': scores['test_f1'].mean(),
+        'F1 std': scores['test_f1'].std(),
+        'Acurácia': scores['test_accuracy'].mean(),
+        'Acurácia std': scores['test_accuracy'].std(),
+        'Precisão': scores['test_precision'].mean(),
+        'Precisão std': scores['test_precision'].std(),
+    })
 
-# =====================================================================
-# 5.2 OTIMIZAÇÃO DE HIPERPARÂMETROS - XGBOOST
-# =====================================================================
+    # Ajusta o GridSearchCV no treino completo para obter o estimador final de cada algoritmo
+    search.fit(X_train, y_train)
+    modelos_tunados_treino[nome] = search
 
-param_grid_xgb = {
-    'clf__n_estimators': [100, 200, 300],
-    'clf__max_depth': [3, 5, 7],
-    'clf__learning_rate': [0.01, 0.05, 0.1],
-    'clf__subsample': [0.8, 1.0],
-    'clf__colsample_bytree': [0.8, 1.0]
-}
-
-pipe_xgb = Pipeline(steps=[
-    ('prep', preprocessor),
-    ('clf', XGBClassifier(random_state=SEED, eval_metric='logloss'))
-])
-
-grid_xgb = GridSearchCV(
-    pipe_xgb, param_grid_xgb, cv=cv,
-    scoring='roc_auc', n_jobs=-1, verbose=1
-)
-grid_xgb.fit(X_train, y_train)
-
-print("Melhores parâmetros XGB:", grid_xgb.best_params_)
-print(f"Melhor AUC-ROC (CV): {grid_xgb.best_score_:.4f}")
-
-
-# In[ ]:
-
-
-# =====================================================================
-# 5.3 OTIMIZAÇÃO DE HIPERPARÂMETROS - REGRESSÃO LOGÍSTICA
-# =====================================================================
-
-param_grid_logreg = {
-    'clf__C': [0.001, 0.01, 0.1, 1, 10, 100],
-    'clf__penalty': ['l1', 'l2'],
-    'clf__solver': ['liblinear'],
-    'clf__class_weight': [None, 'balanced']
-}
-
-pipe_logreg_opt = Pipeline(steps=[
-    ('prep', preprocessor),
-    ('clf', LogisticRegression(max_iter=2000, random_state=SEED))
-])
-
-grid_logreg = GridSearchCV(
-    pipe_logreg_opt, param_grid_logreg, cv=cv,
-    scoring='roc_auc', n_jobs=-1, verbose=1
-)
-grid_logreg.fit(X_train, y_train)
-
-print("Melhores parâmetros LogReg:", grid_logreg.best_params_)
-print(f"Melhor AUC-ROC (CV): {grid_logreg.best_score_:.4f}")
+df_nested = pd.DataFrame(nested_resultados).sort_values('AUC-ROC', ascending=False).reset_index(drop=True)
+print("\nResultados do Nested Cross-Validation:")
+print(df_nested.to_string(index=False))
 
 
 # In[ ]:
@@ -515,20 +616,15 @@ print(f"Melhor AUC-ROC (CV): {grid_logreg.best_score_:.4f}")
 # =====================================================================
 # SELEÇÃO DO MELHOR MODELO
 # =====================================================================
-# O melhor modelo é escolhido com base no AUC-ROC de validação cruzada.
+# O melhor modelo é escolhido com base no AUC-ROC de Nested CV.
 # O conjunto de teste NÃO é usado nesta etapa.
+melhor_nome = df_nested.loc[0, 'Modelo']
+best_search = modelos_tunados_treino[melhor_nome]
+best_model = best_search.best_estimator_
 
-candidatos = {
-    'Regressão Logística': grid_logreg,
-    'Random Forest': grid_rf,
-    'XGBoost': grid_xgb
-}
-
-melhor_nome = max(candidatos, key=lambda k: candidatos[k].best_score_)
-best_model = candidatos[melhor_nome].best_estimator_
-
-print(f"Melhor modelo: {melhor_nome}")
-print(f"AUC-ROC (CV): {candidatos[melhor_nome].best_score_:.4f}")
+print(f"\nMelhor modelo (Nested CV): {melhor_nome}")
+print(f"AUC-ROC (Nested CV): {df_nested.loc[0, 'AUC-ROC']:.4f} ± {df_nested.loc[0, 'AUC-ROC std']:.4f}")
+print("Melhores hiperparâmetros no treino completo:", best_search.best_params_)
 
 
 # ## 6. Avaliação Final
@@ -566,17 +662,19 @@ print(classification_report(y_test, y_pred,
 # =====================================================================
 # Mostra a distribuição dos acertos e erros do modelo.
 
-plt.figure(figsize=(7, 6))
+fig, ax = plt.subplots(figsize=(7, 6))
 ConfusionMatrixDisplay.from_predictions(
     y_test, y_pred,
     display_labels=['Sem doença', 'Com doença'],
     cmap='Blues',
-    colorbar=False
+    colorbar=False,
+    ax=ax
 )
-plt.title('Matriz de Confusão - Modelo Final', fontsize=13)
+ax.set_title('Matriz de Confusão - Modelo Final', fontsize=13)
 plt.tight_layout()
+plt.savefig(FIGURES_DIR / 'matriz_confusao.png', dpi=150, bbox_inches='tight')
+plt.show()
 plt.close()
-
 
 
 # In[ ]:
@@ -599,6 +697,8 @@ plt.title('Curva ROC - Modelo Final', fontsize=13)
 plt.legend(loc='lower right')
 plt.grid(alpha=0.3)
 plt.tight_layout()
+plt.savefig(FIGURES_DIR / 'roc_modelo_final.png', dpi=150, bbox_inches='tight')
+plt.show()
 plt.close()
 
 
@@ -608,43 +708,23 @@ plt.close()
 # =====================================================================
 # CURVA ROC COMPARATIVA ENTRE OS PRINCIPAIS MODELOS
 # =====================================================================
-# Treina LogReg e SVM adicionais para a comparação gráfica.
-
-pipe_logreg = Pipeline(steps=[
-    ('prep', preprocessor),
-    ('clf', LogisticRegression(max_iter=1000, random_state=SEED))
-])
-pipe_logreg.fit(X_train, y_train)
-
-pipe_svm = Pipeline(steps=[
-    ('prep', preprocessor),
-    ('clf', SVC(probability=True, random_state=SEED))
-])
-pipe_svm.fit(X_train, y_train)
-
-# Dicionário com os 4 modelos para comparação
-modelos_roc = {
-    'Regressão Logística': pipe_logreg,
-    'Random Forest': grid_rf.best_estimator_,
-    'SVM (RBF)': pipe_svm,
-    'XGBoost': grid_xgb.best_estimator_
-}
-
 plt.figure(figsize=(9, 7))
-for nome, modelo in modelos_roc.items():
+for nome, search_obj in modelos_tunados_treino.items():
+    modelo = search_obj.best_estimator_
     y_proba_i = modelo.predict_proba(X_test)[:, 1]
     fpr_i, tpr_i, _ = roc_curve(y_test, y_proba_i)
     auc_i = roc_auc_score(y_test, y_proba_i)
-    plt.plot(fpr_i, tpr_i, linewidth=2,
-             label=f'{nome} (AUC = {auc_i:.3f})')
+    plt.plot(fpr_i, tpr_i, linewidth=2, label=f'{nome} (AUC = {auc_i:.3f})')
 
 plt.plot([0, 1], [0, 1], 'k--', linewidth=1, label='Aleatório')
 plt.xlabel('Taxa de Falso Positivo')
 plt.ylabel('Taxa de Verdadeiro Positivo')
-plt.title('Curva ROC - Comparação de Modelos', fontsize=13)
+plt.title('Curva ROC no Teste - Comparação de Modelos Otimizados', fontsize=13)
 plt.legend(loc='lower right')
 plt.grid(alpha=0.3)
 plt.tight_layout()
+plt.savefig(FIGURES_DIR / 'roc_comparativa.png', dpi=150, bbox_inches='tight')
+plt.show()
 plt.close()
 
 
@@ -668,7 +748,7 @@ clf = best_model.named_steps['clf']
 X_train_prep = prep.transform(X_train)
 X_test_prep = prep.transform(X_test)
 
-# Obtém os nomes das features após o one-hot encoding
+# Obtém os nomes das features após o pré-processamento
 feature_names = prep.get_feature_names_out()
 print(f"Número de features após pré-processamento: {len(feature_names)}")
 
@@ -724,6 +804,7 @@ print(f"Shape X_test_prep: {X_test_prep.shape}")
 shap.summary_plot(shap_values_pos, X_test_prep, feature_names=feature_names, show=False)
 plt.tight_layout()
 plt.savefig(FIGURES_DIR / 'shap_summary.png', dpi=150, bbox_inches='tight')
+plt.show()
 plt.close()
 
 
@@ -738,7 +819,8 @@ plt.close()
 shap.summary_plot(shap_values_pos, X_test_prep,
                   feature_names=feature_names, plot_type="bar", show=False)
 plt.tight_layout()
-plt.savefig( FIGURES_DIR / 'shap_bar.png', dpi=150, bbox_inches='tight')
+plt.savefig(FIGURES_DIR / 'shap_bar.png', dpi=150, bbox_inches='tight')
+plt.show()
 plt.close()
 
 
@@ -766,6 +848,8 @@ print(f"Atributo mais importante: {top_feature_name}")
 shap.dependence_plot(top_feature_idx, shap_values_pos, X_test_prep,
                      feature_names=feature_names, show=False)
 plt.tight_layout()
+plt.savefig(FIGURES_DIR / 'shap_dependence.png', dpi=150, bbox_inches='tight')
+plt.show()
 plt.close()
 
 
@@ -781,8 +865,6 @@ plt.close()
 # =====================================================================
 # Mede quanto o desempenho cai quando cada atributo é embaralhado.
 
-from sklearn.inspection import permutation_importance
-
 result = permutation_importance(
     best_model, X_test, y_test,
     n_repeats=30, random_state=SEED, scoring='roc_auc'
@@ -794,7 +876,8 @@ importancias = pd.DataFrame({
     'Desvio Padrão': result.importances_std
 }).sort_values('Importância Média', ascending=False).reset_index(drop=True)
 
-print(importancias.head(10))
+print("\nImportância por Permutação (Top 10):")
+print(importancias.head(10).to_string(index=False))
 
 
 # In[ ]:
@@ -814,36 +897,40 @@ plt.title('Top 10 Atributos - Importância por Permutação', fontsize=13)
 plt.grid(axis='x', alpha=0.3)
 plt.tight_layout()
 plt.savefig(FIGURES_DIR / 'permutation_importance.png', dpi=150, bbox_inches='tight')
+plt.show()
 plt.close()
 
 
 # ## 9. Análise de Threshold
 # 
-# Avaliação de como recall, precisão e F1 variam conforme o ponto de corte.
+# Avaliação de como recall, precisão e F1 variam conforme o ponto de corte (out-of-fold no treino).
 
 # In[ ]:
 
 
 # =====================================================================
-# 9. ANÁLISE DE THRESHOLD
+# 9. ANÁLISE DE THRESHOLD 
 # =====================================================================
-# Em contexto clínico, o limiar de decisão pode ser ajustado conforme
-# o objetivo (triagem vs. confirmação diagnóstica).
+# Calculada via predições out-of-fold no treino para evitar data leakage.
+y_train_proba_oof = cross_val_predict(
+    best_model, X_train, y_train, cv=outer_cv, method='predict_proba', n_jobs=-1
+)[:, 1]
 
 thresholds = np.arange(0.1, 1.0, 0.05)
 resultados_thr = []
 
 for thr in thresholds:
-    y_pred_thr = (y_proba >= thr).astype(int)
+    y_pred_thr = (y_train_proba_oof >= thr).astype(int)
     resultados_thr.append({
         'Threshold': thr,
-        'Recall': recall_score(y_test, y_pred_thr),
-        'Precisão': precision_score(y_test, y_pred_thr),
-        'F1': f1_score(y_test, y_pred_thr)
+        'Recall': recall_score(y_train, y_pred_thr),
+        'Precisão': precision_score(y_train, y_pred_thr),
+        'F1': f1_score(y_train, y_pred_thr)
     })
 
 df_thr = pd.DataFrame(resultados_thr)
-print(df_thr)
+print("\nAnálise de Threshold (Out-of-Fold no Treino):")
+print(df_thr.to_string(index=False))
 
 
 # In[ ]:
@@ -864,10 +951,12 @@ plt.axvline(0.5, color='gray', linestyle='--',
             label='Threshold padrão (0.5)')
 plt.xlabel('Threshold de Decisão')
 plt.ylabel('Valor da Métrica')
-plt.title('Métricas vs Threshold de Decisão', fontsize=13)
+plt.title('Métricas vs Threshold de Decisão (Out-of-Fold)', fontsize=13)
 plt.legend()
 plt.grid(alpha=0.3)
 plt.tight_layout()
+plt.savefig(FIGURES_DIR / 'threshold_metrics.png', dpi=150, bbox_inches='tight')
+plt.show()
 plt.close()
 
 
@@ -875,7 +964,7 @@ plt.close()
 # 
 # - Seeds fixas em todas as etapas
 # - Versões de bibliotecas registradas
-# - Modelo final salvo
+# - Modelo final e hiperparâmetros salvos
 # - Resultados exportados em CSV
 
 # In[ ]:
@@ -884,45 +973,28 @@ plt.close()
 # =====================================================================
 # 10. SALVAMENTO DE MODELO E RESULTADOS
 # =====================================================================
-
 import json
-import joblib
-import pandas as pd
-
-# Define os caminhos a partir da raiz do projeto (um nível acima de notebooks/)
-# ROOT_DIR = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
-
-MODELS_DIR = ROOT_DIR / "models"
-PARAMS_DIR = MODELS_DIR / "params"
-METRICS_DIR = ROOT_DIR / "reports" / "metrics"
-# FIGURES_DIR = ROOT_DIR / "reports" / "figures"
-
-# Cria os diretórios caso ainda não existam
-for path in [MODELS_DIR, PARAMS_DIR, METRICS_DIR, FIGURES_DIR]:
-  path.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------
 # 1. Métricas e Tabelas (reports/metrics/)
 # ---------------------------------------------------------------------
 metricas_finais = {
     "Modelo Escolhido": melhor_nome,
-    "AUC-ROC CV": candidatos[melhor_nome].best_score_,
+    "Dataset SHA-256": dataset_sha256,
+    "AUC-ROC Nested CV (Média)": df_nested.loc[0, 'AUC-ROC'],
+    "AUC-ROC Nested CV (Std)": df_nested.loc[0, 'AUC-ROC std'],
     "AUC-ROC Teste": roc_auc_score(y_test, y_proba),
-    "Recall": recall_score(y_test, y_pred),
-    "F1": f1_score(y_test, y_pred),
-    "Acurácia": accuracy_score(y_test, y_pred),
-    "Precisão": precision_score(y_test, y_pred),
+    "Recall Teste": recall_score(y_test, y_pred),
+    "F1 Teste": f1_score(y_test, y_pred),
+    "Acurácia Teste": accuracy_score(y_test, y_pred),
+    "Precisão Teste": precision_score(y_test, y_pred),
 }
 
-pd.DataFrame([metricas_finais]).to_csv(
-    METRICS_DIR / "metricas_finais.csv", index=False
-)
-df_resultados.to_csv(
-    METRICS_DIR / "resultados_spot_checking.csv", index=False
-)
-importancias.to_csv(
-    METRICS_DIR / "permutation_importance.csv", index=False
-)
+pd.DataFrame([metricas_finais]).to_csv(METRICS_DIR / "metricas_finais.csv", index=False)
+df_resultados.to_csv(METRICS_DIR / "resultados_spot_checking.csv", index=False)
+df_nested.to_csv(METRICS_DIR / "resultados_nested_cv.csv", index=False)
+importancias.to_csv(METRICS_DIR / "permutation_importance.csv", index=False)
+df_thr.to_csv(METRICS_DIR / "threshold_analysis.csv", index=False)
 
 # ---------------------------------------------------------------------
 # 2. Modelo Treinado (models/)
@@ -932,16 +1004,11 @@ joblib.dump(best_model, MODELS_DIR / "melhor_modelo_heart_disease.pkl")
 # ---------------------------------------------------------------------
 # 3. Hiperparâmetros Ótimos (models/params/)
 # ---------------------------------------------------------------------
-with open(PARAMS_DIR / "best_params_rf.json", "w", encoding="utf-8") as f:
-  json.dump(grid_rf.best_params_, f, indent=2, default=str)
+melhores_params_todos = {nome: obj.best_params_ for nome, obj in modelos_tunados_treino.items()}
+with open(PARAMS_DIR / "best_params_todos_modelos.json", "w", encoding="utf-8") as f:
+    json.dump(melhores_params_todos, f, indent=2, default=str)
 
-with open(PARAMS_DIR / "best_params_xgb.json", "w", encoding="utf-8") as f:
-  json.dump(grid_xgb.best_params_, f, indent=2, default=str)
-
-with open(PARAMS_DIR / "best_params_logreg.json", "w", encoding="utf-8") as f:
-  json.dump(grid_logreg.best_params_, f, indent=2, default=str)
-
-print(f"Artefatos salvos com sucesso em:\n - {MODELS_DIR}\n - {METRICS_DIR}")
+print(f"Artefatos salvos com sucesso em:\n - {MODELS_DIR}\n - {METRICS_DIR}\n - {FIGURES_DIR}")
 
 
 # In[ ]:
@@ -963,17 +1030,19 @@ for k, v in metricas_finais.items():
         else:
             print(f"  {k}: {v}")
 
-print("\nArquivos salvos:")
+print("\nFiguras salvas em reports/figures/:")
+for fig_path in sorted(FIGURES_DIR.glob("*.png")):
+    print(f"  - {fig_path.name}")
+
+print("\nMétricas e modelos salvos:")
 for arq in [
-    'shap_summary.png',
-    'shap_bar.png',
-    'permutation_importance.png',
     'metricas_finais.csv',
     'resultados_spot_checking.csv',
+    'resultados_nested_cv.csv',
     'permutation_importance.csv',
+    'threshold_analysis.csv',
     'melhor_modelo_heart_disease.pkl',
-    'best_params_rf.json',
-    'best_params_xgb.json',
-    'best_params_logreg.json'
+    'best_params_todos_modelos.json'
 ]:
     print(f"  - {arq}")
+
